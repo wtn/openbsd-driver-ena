@@ -327,8 +327,11 @@ struct ena_create_sq_resp {
 #define ENA_FEAT_HW_HINTS		3
 #define ENA_FEAT_LLQ			4
 #define ENA_FEAT_MAX_QUEUES_EXT		7
+#define ENA_FEAT_RSS_HASH_FUNCTION	10
 #define ENA_FEAT_STATELESS_OFFLOAD	11
+#define ENA_FEAT_RSS_INDIRECTION_TABLE	12
 #define ENA_FEAT_MTU			14
+#define ENA_FEAT_RSS_HASH_INPUT		18
 #define ENA_FEAT_AENQ_CONFIG		26
 #define ENA_FEAT_LINK_CONFIG		27
 #define ENA_FEAT_HOST_ATTR_CONFIG	28
@@ -379,6 +382,86 @@ struct ena_feat_max_queues {
 	uint32_t		 emq_max_header_size;
 	uint16_t		 emq_max_packet_tx_descs;
 	uint16_t		 emq_max_packet_rx_descs;
+} __packed;
+
+/* STATELESS_OFFLOAD (get) */
+struct ena_feat_offload {
+	uint32_t		 efo_tx;
+	uint32_t		 efo_rx_supported;
+	uint32_t		 efo_rx_enabled;
+} __packed;
+
+#define ENA_OFFLOAD_TX_L3_IPV4		(1U << 0)	/* efo_tx */
+#define ENA_OFFLOAD_TX_L4_IPV4_PART	(1U << 1)
+#define ENA_OFFLOAD_RX_L3_IPV4		(1U << 0)	/* efo_rx_supported */
+#define ENA_OFFLOAD_RX_L4_IPV4		(1U << 1)
+
+/* Protocol indexes in the TX descriptor and RX completion. */
+#define ENA_L3_PROTO_IPV4		8
+#define ENA_L4_PROTO_TCP		12
+#define ENA_L4_PROTO_UDP		13
+
+/*
+ * RSS.  The hash key, the per-protocol hash fields and the indirection
+ * table travel in a control buffer; the inline part of the command
+ * carries the selectors.  Indirection table entries name RX SQs.
+ */
+#define ENA_RSS_TOEPLITZ		1
+#define ENA_RSS_KEY_WORDS		10
+#define ENA_RSS_PROTO_NUM		16
+#define ENA_RSS_PROTO_TCP4		0
+#define ENA_RSS_PROTO_UDP4		1
+#define ENA_RSS_PROTO_TCP6		2
+#define ENA_RSS_PROTO_UDP6		3
+#define ENA_RSS_PROTO_IP4		4
+#define ENA_RSS_PROTO_IP6		5
+#define ENA_RSS_PROTO_IP4_FRAG		6
+#define ENA_RSS_L3_DA			(1U << 2)
+#define ENA_RSS_L3_SA			(1U << 3)
+#define ENA_RSS_L4_DP			(1U << 4)
+#define ENA_RSS_L4_SP			(1U << 5)
+#define ENA_RSS_L3_SORT			(1U << 1)
+#define ENA_RSS_L4_SORT			(1U << 2)
+
+/* RSS_HASH_FUNCTION (set): inline selector, key in the control buffer */
+struct ena_feat_rss_func {
+	uint32_t		 erf_supported;
+	uint32_t		 erf_selected;	/* 1 << ENA_RSS_TOEPLITZ */
+	uint32_t		 erf_init_val;
+} __packed;
+
+struct ena_rss_key {
+	uint32_t		 erk_key_parts;
+	uint32_t		 erk_rsvd;
+	uint32_t		 erk_key[ENA_RSS_KEY_WORDS];
+} __packed;
+
+/* RSS_HASH_INPUT (set): inline sort flags, fields in the control buffer */
+struct ena_feat_rss_input {
+	uint16_t		 eri_supported_sort;
+	uint16_t		 eri_enabled_sort;
+} __packed;
+
+struct ena_rss_fields {
+	struct {
+		uint16_t	 fields;
+		uint16_t	 rsvd;
+	}			 erf_proto[4][ENA_RSS_PROTO_NUM];	/* [1] selected */
+} __packed;
+
+/* RSS_INDIRECTION_TABLE (set): log2 size inline, entries in the buffer */
+struct ena_feat_rss_table {
+	uint16_t		 ert_min_size;
+	uint16_t		 ert_max_size;
+	uint16_t		 ert_size;	/* log2 */
+	uint8_t			 ert_flags;
+	uint8_t			 ert_rsvd;
+	uint32_t		 ert_inline_index;	/* ~0: none */
+} __packed;
+
+struct ena_rss_entry {
+	uint16_t		 ere_sq_idx;
+	uint16_t		 ere_rsvd;
 } __packed;
 
 /* MTU (set), excludes L2 */
@@ -544,7 +627,14 @@ struct ena_rx_desc {
 	uint16_t		 erd_rsvd2;
 } __packed __aligned(8);
 
+#define ENA_RXC_L3_PROTO_MASK		0x1f
 #define ENA_RXC_MBZ7			(1U << 7)
+#define ENA_RXC_L4_PROTO_SHIFT		8
+#define ENA_RXC_L4_PROTO_MASK		(0x1fU << 8)
+#define ENA_RXC_L3_CSUM_ERR		(1U << 13)
+#define ENA_RXC_L4_CSUM_ERR		(1U << 14)
+#define ENA_RXC_IPV4_FRAG		(1U << 15)
+#define ENA_RXC_L4_CSUM_CHECKED		(1U << 16)
 #define ENA_RXC_MBZ17			(1U << 17)
 #define ENA_RXC_PHASE			(1U << 24)
 #define ENA_RXC_FIRST			(1U << 26)
@@ -592,7 +682,11 @@ struct ena_rx_cdesc {
 #define ENA_TXD_LAST			(1U << 27)
 #define ENA_TXD_COMP_REQ		(1U << 28)
 
-#define ENA_TXD_DF			(1U << 4)	/* etd_meta_ctrl */
+#define ENA_TXD_L3_PROTO_MASK		0xf		/* etd_meta_ctrl */
+#define ENA_TXD_DF			(1U << 4)
+#define ENA_TXD_L4_PROTO_SHIFT		8
+#define ENA_TXD_L3_CSUM_EN		(1U << 13)
+#define ENA_TXD_L4_CSUM_EN		(1U << 14)
 #define ENA_TXD_L4_CSUM_PARTIAL		(1U << 17)
 #define ENA_TXD_REQ_ID_LO_SHIFT		22		/* req_id 9:0 */
 
@@ -617,6 +711,7 @@ struct ena_tx_desc {
 #define ENA_TXM_EXT_VALID		(1U << 14)	/* etd_len_ctrl */
 #define ENA_TXM_ETH_META_TYPE		(1U << 20)
 #define ENA_TXM_META_STORE		(1U << 21)
+#define ENA_TXM_L3_HDR_OFF_SHIFT	8		/* etd_addr_lo */
 
 /* One 8-byte completion per packet, carrying its req_id. */
 #define ENA_TXC_F_PHASE			(1U << 0)

@@ -50,12 +50,14 @@
 #include <sys/timeout.h>
 #include <sys/atomic.h>
 #include <sys/kstat.h>
+#include <sys/intrmap.h>
 
 #include <machine/bus.h>
 #include <machine/intr.h>
 
 #include <net/if.h>
 #include <net/if_media.h>
+#include <net/toeplitz.h>
 
 #if NBPFILTER > 0
 #include <net/bpf.h>
@@ -120,7 +122,13 @@ CTASSERT(sizeof(struct ena_tx_cdesc) == 8);
 /* Smaller rings than this can't even hold one max-sized packet. */
 #define ENA_NDESCS_MIN		16
 
-#define ENA_IO_VECTOR		1	/* MSI-X vector of the IO pair */
+#define ENA_MAX_QUEUES		8	/* IO queue pairs, one MSI-X vector each */
+#define ENA_RSS_TABLE_LOG	7	/* log2 of the RSS indirection table */
+#define ENA_RSS_TABLE_SIZE	(1U << ENA_RSS_TABLE_LOG)
+/* Layout of the RSS control buffer page. */
+#define ENA_RSS_KEY_OFF		0
+#define ENA_RSS_FIELDS_OFF	64
+#define ENA_RSS_TABLE_OFF	512
 
 /* DMA segments per TX packet; more than this gets defragmented. */
 #define ENA_TX_NSEGS		8
@@ -275,6 +283,7 @@ struct ena_kv_tpl {
  */
 struct ena_rxr {
 	struct ena_softc	*rxr_sc;
+	struct ena_queue	*rxr_q;
 	struct mutex		 rxr_mtx;
 	struct if_rxring	 rxr_acct;
 	struct timeout		 rxr_refill;
@@ -316,6 +325,7 @@ struct ena_tx_slot {
  */
 struct ena_txr {
 	struct ena_softc	*txr_sc;
+	struct ena_queue	*txr_q;
 	struct ena_dmamem	 txr_sq_ring;
 	struct ena_dmamem	 txr_cq_ring;
 	struct ena_tx_slot	*txr_slots;
@@ -348,6 +358,22 @@ struct ena_txr {
  * (kick) - live in one table so the pair can never be mismatched.  submit
  * returns the SQ units (descriptors or entries) the packet consumed.
  */
+/*
+ * One IO queue pair: an RX and a TX ring sharing an MSI-X vector, bound
+ * to the CPU intrmap picked for it, and the stack queues that feed and
+ * drain it.  The rings exist only while the interface is up.
+ */
+struct ena_queue {
+	struct ena_softc	*q_sc;
+	unsigned int		 q_id;
+	void			*q_ih;
+	char			 q_name[16];
+	struct ena_rxr		*q_rxr;
+	struct ena_txr		*q_txr;
+	struct ifqueue		*q_ifq;
+	struct ifiqueue		*q_ifiq;
+};
+
 struct ena_tx_ops {
 	unsigned int	(*txo_submit)(struct ena_txr *, struct ena_tx_slot *);
 	void		(*txo_kick)(struct ena_txr *);
@@ -361,6 +387,8 @@ struct ena_softc {
 	pci_chipset_tag_t	 sc_pc;
 	pcitag_t		 sc_tag;
 	bus_dma_tag_t		 sc_dmat;
+	int			 sc_dma64;	/* BUS_DMA_64BIT or 0 */
+	unsigned int		 sc_dma_width;	/* device DMA address bits */
 	bus_space_tag_t		 sc_memt;
 	bus_space_handle_t	 sc_memh;
 	bus_size_t		 sc_mems;
@@ -395,8 +423,10 @@ struct ena_softc {
 	struct task		 sc_aenq_task;
 
 	void			*sc_ih_admin;	/* MSI-X vector 0 */
-	void			*sc_ih_queue;	/* MSI-X vector 1 */
-	char			 sc_qintr_name[16];
+	struct intrmap		*sc_intrmap;	/* IO vectors 1..n to CPUs */
+	struct ena_queue	*sc_queues;
+	unsigned int		 sc_nqueues;
+	struct ena_dmamem	 sc_rss_buf;	/* RSS control buffers */
 
 	struct mutex		 sc_link_mtx;
 	int			 sc_link_state;
@@ -430,14 +460,16 @@ struct ena_softc {
 	uint32_t		 sc_supported_features;
 	uint32_t		 sc_capabilities;
 	uint32_t		 sc_max_mtu;
+	uint32_t		 sc_offload_tx;	/* STATELESS_OFFLOAD bits */
+	uint32_t		 sc_offload_rx;
 	uint32_t		 sc_max_tx_sq_depth;
 	uint32_t		 sc_max_rx_sq_depth;
 	uint16_t		 sc_max_tx_segs;
+	uint16_t		 sc_max_rx_segs;	/* RX descriptors per frame */
+	unsigned int		 sc_max_queues;	/* IO queue pairs the device offers */
 	uint16_t		 sc_tx_max_hdr;	/* LLQ push limit, bytes */
 
 	/* IO rings, allocated on up, freed on down. */
-	struct ena_rxr		*sc_rxr;
-	struct ena_txr		*sc_txr;
 	unsigned int		 sc_rx_ndescs;
 	unsigned int		 sc_tx_ndescs;
 	unsigned int		 sc_rx_buf_len;	/* payload bytes per RX buffer */
@@ -554,7 +586,8 @@ static void	ena_hostinfo_init(struct ena_softc *);
 static void	ena_hostinfo_set(struct ena_softc *);
 
 static int	ena_aq_create_cq(struct ena_softc *, unsigned int,
-		    struct ena_dmamem *, size_t, uint16_t *, bus_size_t *);
+		    struct ena_dmamem *, size_t, unsigned int, uint16_t *,
+		    bus_size_t *);
 static int	ena_aq_destroy_cq(struct ena_softc *, uint16_t);
 static int	ena_aq_create_sq(struct ena_softc *, uint8_t, int,
 		    uint16_t, unsigned int, struct ena_dmamem *,
@@ -564,20 +597,22 @@ static int	ena_aq_destroy_sq(struct ena_softc *, uint16_t, uint8_t);
 static void	ena_llq_negotiate(struct ena_softc *);
 
 static struct ena_rxr *
-		ena_rxr_alloc(struct ena_softc *);
+		ena_rxr_alloc(struct ena_softc *, struct ena_queue *);
 static void	ena_rxr_free(struct ena_softc *, struct ena_rxr *);
 static int	ena_rxr_init(struct ena_softc *, struct ena_rxr *);
 static void	ena_rxr_deinit(struct ena_softc *, struct ena_rxr *);
 static void	ena_rxfill(struct ena_rxr *);
 static void	ena_rxrefill(void *);
+static void	ena_rx_csum(struct ena_softc *, struct mbuf *, uint32_t);
 static void	ena_rxeof(struct ena_rxr *);
 
 static struct ena_txr *
-		ena_txr_alloc(struct ena_softc *);
+		ena_txr_alloc(struct ena_softc *, struct ena_queue *);
 static void	ena_txr_free(struct ena_softc *, struct ena_txr *);
 static int	ena_txr_init(struct ena_softc *, struct ena_txr *);
 static void	ena_txr_deinit(struct ena_softc *, struct ena_txr *);
 static int	ena_load_mbuf(struct ena_txr *, bus_dmamap_t, struct mbuf *);
+static int	ena_tx_csum(struct mbuf *, uint32_t *, uint32_t *);
 static unsigned int
 		ena_tx_submit_host(struct ena_txr *, struct ena_tx_slot *);
 static unsigned int
@@ -600,6 +635,7 @@ static void	ena_arm(struct ena_softc *);
 static int	ena_intr_admin(void *);
 static int	ena_intr_queue(void *);
 
+static int	ena_set_mtu(struct ena_softc *);
 static int	ena_up(struct ena_softc *);
 static int	ena_down(struct ena_softc *);
 static int	ena_ioctl(struct ifnet *, u_long, caddr_t);
@@ -691,7 +727,10 @@ ena_attach(struct device *parent, struct device *self, void *aux)
 	struct pci_attach_args *pa = aux;
 	struct ifnet *ifp = &sc->sc_ac.ac_if;
 	pci_intr_handle_t ih;
+	struct ena_queue *q;
 	const char *errstr, *intrstr;
+	unsigned int i;
+	int nvec;
 	pcireg_t memtype;
 	uint8_t enaddr[ETHER_ADDR_LEN];
 	uint32_t ver, caps;
@@ -745,12 +784,16 @@ ena_attach(struct device *parent, struct device *self, void *aux)
 
 	ver = ena_rd(sc, ENA_VERSION);
 	caps = ena_rd(sc, ENA_CAPS);
-	if (ENA_CAPS_RESET_TIMEOUT(caps) == 0) {
+	sc->sc_dma_width = ENA_CAPS_DMA_ADDR_WIDTH(caps);
+	if (ENA_CAPS_RESET_TIMEOUT(caps) == 0 || sc->sc_dma_width < 32 ||
+	    sc->sc_dma_width > 48) {
 		printf(": bogus caps %08x\n", caps);
 		goto unmap;
 	}
 	sc->sc_aq_timeout_us = ENA_CAPS_AQ_TIMEOUT(caps) ?
 	    ENA_CAPS_AQ_TIMEOUT(caps) * 100000 : ENA_AQ_TIMEOUT_US;
+	/* The mbuf maps have no width check: narrower devices stay low. */
+	sc->sc_dma64 = sc->sc_dma_width == 48 ? BUS_DMA_64BIT : 0;
 
 	if (ena_aq_alloc(sc) != 0) {
 		printf(": unable to allocate admin queue\n");
@@ -793,41 +836,67 @@ ena_attach(struct device *parent, struct device *self, void *aux)
 		goto shutdown;
 	}
 
-	if (pci_intr_map_msix(pa, 1, &ih) != 0) {
-		printf(": unable to map queue interrupt\n");
+	/*
+	 * One IO queue pair per vector beyond the admin one, as many as
+	 * intrmap(9) spreads over the CPUs within the device's limit.
+	 */
+	nvec = pci_intr_msix_count(pa);
+	if (nvec < 2) {
+		printf(": not enough MSI-X vectors\n");
 		goto free_admin_intr;
 	}
-	snprintf(sc->sc_qintr_name, sizeof(sc->sc_qintr_name), "%s:0",
-	    DEVNAME(sc));
-	sc->sc_ih_queue = pci_intr_establish(pa->pa_pc, ih,
-	    IPL_NET | IPL_MPSAFE, ena_intr_queue, sc, sc->sc_qintr_name);
-	if (sc->sc_ih_queue == NULL) {
-		printf(": unable to establish queue interrupt\n");
+	sc->sc_intrmap = intrmap_create(&sc->sc_dev, nvec - 1,
+	    MIN(ENA_MAX_QUEUES, sc->sc_max_queues), 0);
+	if (sc->sc_intrmap == NULL) {
+		printf(": unable to create interrupt map\n");
 		goto free_admin_intr;
+	}
+	sc->sc_nqueues = intrmap_count(sc->sc_intrmap);
+	sc->sc_queues = mallocarray(sc->sc_nqueues, sizeof(*q), M_DEVBUF,
+	    M_WAITOK | M_ZERO);
+
+	for (i = 0; i < sc->sc_nqueues; i++) {
+		q = &sc->sc_queues[i];
+		q->q_sc = sc;
+		q->q_id = i;
+		if (pci_intr_map_msix(pa, i + 1, &ih) != 0) {
+			printf(": unable to map queue interrupt\n");
+			goto free_queues;
+		}
+		snprintf(q->q_name, sizeof(q->q_name), "%s:%u",
+		    DEVNAME(sc), i);
+		q->q_ih = pci_intr_establish_cpu(pa->pa_pc, ih,
+		    IPL_NET | IPL_MPSAFE, intrmap_cpu(sc->sc_intrmap, i),
+		    ena_intr_queue, q, q->q_name);
+		if (q->q_ih == NULL) {
+			printf(": unable to establish queue interrupt\n");
+			goto free_queues;
+		}
 	}
 
-	printf(": v%u.%u, %s%s, address %s\n", ENA_VERSION_MAJOR(ver),
-	    ENA_VERSION_MINOR(ver), intrstr, sc->sc_llq_on ?
-	    (sc->sc_llq_entry_size == ENA_LLQ_ENTRY_MAX ?
-	    ", llq wide" : ", llq") : "",
-	    ether_sprintf(sc->sc_ac.ac_enaddr));
+	printf(": v%u.%u, %s%s, %u queue%s, address %s\n",
+	    ENA_VERSION_MAJOR(ver), ENA_VERSION_MINOR(ver), intrstr,
+	    sc->sc_llq_on ? (sc->sc_llq_entry_size == ENA_LLQ_ENTRY_MAX ?
+	    ", llq wide" : ", llq") : "", sc->sc_nqueues,
+	    sc->sc_nqueues > 1 ? "s" : "", ether_sprintf(sc->sc_ac.ac_enaddr));
 
 	ifp->if_softc = sc;
 	strlcpy(ifp->if_xname, DEVNAME(sc), IFNAMSIZ);
 	ifp->if_flags = IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST;
-	/*
-	 * When porting to 8.0, OR in IFXF_MBUF_64BIT here: the device
-	 * handles 64-bit DMA addresses, but the 7.9 tree lacks the flag.
-	 */
 	ifp->if_xflags = IFXF_MPSAFE;
+#ifdef IFXF_MBUF_64BIT
+	/* 8.0 and later: the RX and TX maps take 64-bit DMA addresses. */
+	if (sc->sc_dma64)
+		ifp->if_xflags |= IFXF_MBUF_64BIT;
+#endif
 	ifp->if_ioctl = ena_ioctl;
 	ifp->if_qstart = ena_start;
-	/*
-	 * Anything beyond 1500 needs SET_FEATURE(MTU) on the device;
-	 * jumbo support is deliberately out of the MVP scope.
-	 */
-	ifp->if_hardmtu = MIN(ETHERMTU, sc->sc_max_mtu);
-	ifq_init_maxlen(&ifp->if_snd, sc->sc_tx_ndescs);
+	/* ena_up() hands the MTU to the device with SET_FEATURE(MTU). */
+	ifp->if_hardmtu = MAX(ETHERMTU, sc->sc_max_mtu);
+	if (ISSET(sc->sc_offload_tx, ENA_OFFLOAD_TX_L3_IPV4))
+		ifp->if_capabilities |= IFCAP_CSUM_IPv4;
+	if (ISSET(sc->sc_offload_tx, ENA_OFFLOAD_TX_L4_IPV4_PART))
+		ifp->if_capabilities |= IFCAP_CSUM_TCPv4 | IFCAP_CSUM_UDPv4;
 
 	ifmedia_init(&sc->sc_media, 0, ena_media_change, ena_media_status);
 	ifmedia_add(&sc->sc_media, IFM_ETHER | IFM_AUTO, 0, NULL);
@@ -835,6 +904,23 @@ ena_attach(struct device *parent, struct device *self, void *aux)
 
 	if_attach(ifp);
 	ether_ifattach(ifp);
+
+	if_attach_queues(ifp, sc->sc_nqueues);
+	if_attach_iqueues(ifp, sc->sc_nqueues);
+	for (i = 0; i < sc->sc_nqueues; i++) {
+		q = &sc->sc_queues[i];
+		q->q_ifq = ifp->if_ifqs[i];
+		q->q_ifiq = ifp->if_iqs[i];
+		q->q_ifq->ifq_softc = q;
+		q->q_ifiq->ifiq_softc = q;
+		ifq_init_maxlen(q->q_ifq, sc->sc_tx_ndescs);
+	}
+
+	/* RSS needs a page for its control buffers; without it, no steering. */
+	if (sc->sc_nqueues > 1 &&
+	    ena_dmamem_alloc(sc, &sc->sc_rss_buf, PAGE_SIZE, PAGE_SIZE) != 0)
+		printf("%s: unable to allocate RSS buffers\n", DEVNAME(sc));
+
 	sc->sc_attached = 1;
 
 	/* Device-lifetime statistics; per-ring kstats come up with the rings. */
@@ -845,6 +931,15 @@ ena_attach(struct device *parent, struct device *self, void *aux)
 
 	return;
 
+free_queues:
+	for (i = 0; i < sc->sc_nqueues; i++) {
+		if (sc->sc_queues[i].q_ih != NULL)
+			pci_intr_disestablish(pa->pa_pc, sc->sc_queues[i].q_ih);
+	}
+	free(sc->sc_queues, M_DEVBUF, sc->sc_nqueues * sizeof(*q));
+	sc->sc_queues = NULL;
+	intrmap_destroy(sc->sc_intrmap);
+	sc->sc_intrmap = NULL;
 free_admin_intr:
 	pci_intr_disestablish(pa->pa_pc, sc->sc_ih_admin);
 shutdown:
@@ -870,6 +965,7 @@ ena_detach(struct device *self, int flags)
 {
 	struct ena_softc *sc = (struct ena_softc *)self;
 	struct ifnet *ifp = &sc->sc_ac.ac_if;
+	unsigned int i;
 
 	if (sc->sc_mems == 0)
 		return (0);
@@ -886,10 +982,17 @@ ena_detach(struct device *self, int flags)
 	NET_UNLOCK();
 
 	ena_wr(sc, ENA_INTR_MASK, ENA_INTR_MASK_ADMIN);
-	intr_barrier(sc->sc_ih_queue);
+	for (i = 0; i < sc->sc_nqueues; i++) {
+		intr_barrier(sc->sc_queues[i].q_ih);
+		pci_intr_disestablish(sc->sc_pc, sc->sc_queues[i].q_ih);
+	}
 	intr_barrier(sc->sc_ih_admin);
-	pci_intr_disestablish(sc->sc_pc, sc->sc_ih_queue);
 	pci_intr_disestablish(sc->sc_pc, sc->sc_ih_admin);
+	free(sc->sc_queues, M_DEVBUF,
+	    sc->sc_nqueues * sizeof(*sc->sc_queues));
+	intrmap_destroy(sc->sc_intrmap);
+	if (ENA_DMA_LEN(&sc->sc_rss_buf) != 0)
+		ena_dmamem_free(sc, &sc->sc_rss_buf);
 	task_del(systq, &sc->sc_aenq_task);
 	task_del(systq, &sc->sc_reset_task);
 	task_del(systq, &sc->sc_stats_task);
@@ -1022,12 +1125,12 @@ ena_dmamem_alloc(struct ena_softc *sc, struct ena_dmamem *edm,
 	edm->edm_size = size;
 
 	if (bus_dmamap_create(sc->sc_dmat, size, 1, size, 0,
-	    BUS_DMA_WAITOK | BUS_DMA_ALLOCNOW | BUS_DMA_64BIT,
+	    BUS_DMA_WAITOK | BUS_DMA_ALLOCNOW | sc->sc_dma64,
 	    &edm->edm_map) != 0)
 		return (1);
 	if (bus_dmamem_alloc(sc->sc_dmat, size, align, 0,
 	    &edm->edm_seg, 1, &nsegs,
-	    BUS_DMA_WAITOK | BUS_DMA_ZERO) != 0)
+	    BUS_DMA_WAITOK | BUS_DMA_ZERO | sc->sc_dma64) != 0)
 		goto destroy;
 	if (bus_dmamem_map(sc->sc_dmat, &edm->edm_seg, nsegs,
 	    size, &edm->edm_kva, BUS_DMA_WAITOK) != 0)
@@ -1035,6 +1138,10 @@ ena_dmamem_alloc(struct ena_softc *sc, struct ena_dmamem *edm,
 	if (bus_dmamap_load(sc->sc_dmat, edm->edm_map, edm->edm_kva,
 	    size, NULL, BUS_DMA_WAITOK) != 0)
 		goto unmap;
+	if ((uint64_t)(ENA_DMA_DVA(edm) + size - 1) >> sc->sc_dma_width) {
+		bus_dmamap_unload(sc->sc_dmat, edm->edm_map);
+		goto unmap;
+	}
 
 	return (0);
 unmap:
@@ -1378,8 +1485,8 @@ ena_stat64(const uint32_t *lo, const uint32_t *hi)
 
 static int
 ena_aq_create_cq(struct ena_softc *sc, unsigned int depth,
-    struct ena_dmamem *ring, size_t entry_size, uint16_t *idx,
-    bus_size_t *unmask_off)
+    struct ena_dmamem *ring, size_t entry_size, unsigned int vector,
+    uint16_t *idx, bus_size_t *unmask_off)
 {
 	union ena_aq_cmd cmd;
 	struct ena_acq_desc resp;
@@ -1391,7 +1498,7 @@ ena_aq_create_cq(struct ena_softc *sc, unsigned int depth,
 	cmd.aqc_create_cq.ecq_caps1 = ENA_CREATE_CQ_INTR_MODE;
 	cmd.aqc_create_cq.ecq_caps2 = entry_size / 4;
 	htolem16(&cmd.aqc_create_cq.ecq_depth, depth);
-	htolem32(&cmd.aqc_create_cq.ecq_msix_vector, ENA_IO_VECTOR);
+	htolem32(&cmd.aqc_create_cq.ecq_msix_vector, vector);
 	ena_set_mem_addr(&cmd.aqc_create_cq.ecq_ba, ENA_DMA_DVA(ring));
 
 	error = ena_aq_exec(sc, &cmd, &resp);
@@ -1482,6 +1589,19 @@ ena_get_device_attributes(struct ena_softc *sc, uint8_t *enaddr)
 	sc->sc_capabilities = lemtoh32(&attr.eda_capabilities);
 	sc->sc_max_mtu = lemtoh32(&attr.eda_max_mtu);
 
+	sc->sc_offload_tx = sc->sc_offload_rx = 0;
+	if (ISSET(sc->sc_supported_features,
+	    1U << ENA_FEAT_STATELESS_OFFLOAD)) {
+		struct ena_feat_offload off;
+
+		/* Optional: without it the stack does the checksums. */
+		if (ena_aq_get_feature(sc, ENA_FEAT_STATELESS_OFFLOAD, 0,
+		    &off, sizeof(off)) == 0) {
+			sc->sc_offload_tx = lemtoh32(&off.efo_tx);
+			sc->sc_offload_rx = lemtoh32(&off.efo_rx_supported);
+		}
+	}
+
 	return (0);
 }
 
@@ -1503,10 +1623,16 @@ ena_get_queue_limits(struct ena_softc *sc)
 		if (error != 0)
 			return (error);
 
+		sc->sc_max_queues = MIN(MIN(lemtoh32(&ext.emqe_max_tx_sq_num),
+		    lemtoh32(&ext.emqe_max_tx_cq_num)),
+		    MIN(lemtoh32(&ext.emqe_max_rx_sq_num),
+		    lemtoh32(&ext.emqe_max_rx_cq_num)));
 		sc->sc_max_tx_sq_depth = lemtoh32(&ext.emqe_max_tx_sq_depth);
 		sc->sc_max_rx_sq_depth = lemtoh32(&ext.emqe_max_rx_sq_depth);
 		sc->sc_max_tx_segs =
 		    lemtoh16(&ext.emqe_max_per_packet_tx_descs);
+		sc->sc_max_rx_segs =
+		    lemtoh16(&ext.emqe_max_per_packet_rx_descs);
 		sc->sc_tx_max_hdr = lemtoh32(&ext.emqe_max_tx_header_size);
 	} else {
 		struct ena_feat_max_queues legacy;
@@ -1516,20 +1642,29 @@ ena_get_queue_limits(struct ena_softc *sc)
 		if (error != 0)
 			return (error);
 
+		sc->sc_max_queues = MIN(lemtoh32(&legacy.emq_max_sq_num),
+		    lemtoh32(&legacy.emq_max_cq_num));
 		sc->sc_max_tx_sq_depth = lemtoh32(&legacy.emq_max_sq_depth);
 		sc->sc_max_rx_sq_depth = lemtoh32(&legacy.emq_max_sq_depth);
 		sc->sc_max_tx_segs =
 		    lemtoh16(&legacy.emq_max_packet_tx_descs);
+		sc->sc_max_rx_segs =
+		    lemtoh16(&legacy.emq_max_packet_rx_descs);
 		sc->sc_tx_max_hdr = lemtoh32(&legacy.emq_max_header_size);
 	}
 
 	/* Clamp the device facts to what the data path can actually use. */
 	if (sc->sc_max_tx_segs == 0 || sc->sc_max_tx_segs > ENA_TX_NSEGS)
 		sc->sc_max_tx_segs = ENA_TX_NSEGS;
+	if (sc->sc_max_rx_segs == 0)
+		sc->sc_max_rx_segs = 1;
 	/*
 	 * sc_tx_max_hdr is clamped in ena_dev_init() once negotiation
 	 * has reported the LLQ entry size the inline header rides in.
 	 */
+
+	if (sc->sc_max_queues == 0)
+		sc->sc_max_queues = 1;
 
 	/* Absurd limits would corrupt the ring math further down. */
 	if (sc->sc_max_tx_sq_depth < ENA_NDESCS_MIN ||
@@ -1998,14 +2133,15 @@ ena_intr_admin(void *xsc)
 }
 
 static int
-ena_intr_queue(void *xsc)
+ena_intr_queue(void *xq)
 {
-	struct ena_softc *sc = xsc;
+	struct ena_queue *q = xq;
+	struct ena_softc *sc = q->q_sc;
 	struct ifnet *ifp = &sc->sc_ac.ac_if;
-	struct ena_rxr *rxr = sc->sc_rxr;
+	struct ena_rxr *rxr = q->q_rxr;
 
 	if (rxr != NULL && ISSET(ifp->if_flags, IFF_RUNNING)) {
-		ena_txeof(sc->sc_txr);
+		ena_txeof(q->q_txr);
 		ena_rxeof(rxr);
 
 		/* Re-arm the vector; the device masked it for us. */
@@ -2278,7 +2414,7 @@ ena_kstat_detach(struct ena_softc *sc)
  */
 
 static struct ena_rxr *
-ena_rxr_alloc(struct ena_softc *sc)
+ena_rxr_alloc(struct ena_softc *sc, struct ena_queue *q)
 {
 	struct ena_rxr *rxr;
 	struct ena_rx_slot *slot;
@@ -2286,6 +2422,7 @@ ena_rxr_alloc(struct ena_softc *sc)
 
 	rxr = malloc(sizeof(*rxr), M_DEVBUF, M_WAITOK | M_ZERO);
 	rxr->rxr_sc = sc;
+	rxr->rxr_q = q;
 	rxr->rxr_ndescs = sc->sc_rx_ndescs;
 	mtx_init(&rxr->rxr_mtx, IPL_NET);
 	timeout_set(&rxr->rxr_refill, ena_rxrefill, rxr);
@@ -2307,7 +2444,7 @@ ena_rxr_alloc(struct ena_softc *sc)
 		slot = &rxr->rxr_slots[i];
 		if (bus_dmamap_create(sc->sc_dmat, sc->sc_rx_buf_len, 1,
 		    sc->sc_rx_buf_len, 0,
-		    BUS_DMA_WAITOK | BUS_DMA_64BIT, &slot->ers_map) != 0)
+		    BUS_DMA_WAITOK | sc->sc_dma64, &slot->ers_map) != 0)
 			goto free_maps;
 	}
 
@@ -2409,7 +2546,7 @@ ena_rxr_init(struct ena_softc *sc, struct ena_rxr *rxr)
 	ENA_DMA_SYNC(sc, &rxr->rxr_cq_ring, BUS_DMASYNC_PREREAD);
 
 	error = ena_aq_create_cq(sc, rxr->rxr_ndescs, &rxr->rxr_cq_ring,
-	    sizeof(struct ena_rx_cdesc), &rxr->rxr_cq_idx,
+	    sizeof(struct ena_rx_cdesc), rxr->rxr_q->q_id + 1, &rxr->rxr_cq_idx,
 	    &rxr->rxr_unmask_off);
 	if (error != 0)
 		return (error);
@@ -2424,8 +2561,8 @@ ena_rxr_init(struct ena_softc *sc, struct ena_rxr *rxr)
 
 	ena_rxfill(rxr);
 
-	/* unit is the queue index; single RX ring today. */
-	rxr->rxr_kstat = ena_kstat_create(sc, "rxq", 0, ena_kstat_rxq_tpl,
+	rxr->rxr_kstat = ena_kstat_create(sc, "rxq", rxr->rxr_q->q_id,
+	    ena_kstat_rxq_tpl,
 	    nitems(ena_kstat_rxq_tpl), &rxr->rxr_st);
 
 	return (0);
@@ -2539,11 +2676,40 @@ ena_rxrefill(void *xrxr)
 	ena_rxfill(xrxr);
 }
 
+/*
+ * Pass the device's checksum verdict to the stack.  Only good results
+ * are reported; a bad or unchecked sum is left for the stack to verify
+ * in software.
+ */
+static void
+ena_rx_csum(struct ena_softc *sc, struct mbuf *m, uint32_t status)
+{
+	if ((status & ENA_RXC_L3_PROTO_MASK) != ENA_L3_PROTO_IPV4)
+		return;
+
+	if (ISSET(sc->sc_offload_rx, ENA_OFFLOAD_RX_L3_IPV4) &&
+	    !ISSET(status, ENA_RXC_L3_CSUM_ERR))
+		SET(m->m_pkthdr.csum_flags, M_IPV4_CSUM_IN_OK);
+
+	if (!ISSET(sc->sc_offload_rx, ENA_OFFLOAD_RX_L4_IPV4) ||
+	    !ISSET(status, ENA_RXC_L4_CSUM_CHECKED) ||
+	    ISSET(status, ENA_RXC_IPV4_FRAG | ENA_RXC_L4_CSUM_ERR))
+		return;
+
+	switch ((status & ENA_RXC_L4_PROTO_MASK) >> ENA_RXC_L4_PROTO_SHIFT) {
+	case ENA_L4_PROTO_TCP:
+		SET(m->m_pkthdr.csum_flags, M_TCP_CSUM_IN_OK);
+		break;
+	case ENA_L4_PROTO_UDP:
+		SET(m->m_pkthdr.csum_flags, M_UDP_CSUM_IN_OK);
+		break;
+	}
+}
+
 static void
 ena_rxeof(struct ena_rxr *rxr)
 {
 	struct ena_softc *sc = rxr->rxr_sc;
-	struct ifnet *ifp = &sc->sc_ac.ac_if;
 	struct mbuf_list ml = MBUF_LIST_INITIALIZER();
 	struct ena_rx_cdesc *ring = ENA_DMA_KVA(&rxr->rxr_cq_ring);
 	struct ena_rx_cdesc *rxc;
@@ -2616,6 +2782,12 @@ ena_rxeof(struct ena_rxr *rxr)
 		if (ISSET(status, ENA_RXC_LAST)) {
 			m = rxr->rxr_m_head;
 			m->m_pkthdr.len = rxr->rxr_m_len;
+			ena_rx_csum(sc, m, status);
+			if (sc->sc_nqueues > 1) {
+				m->m_pkthdr.ph_flowid =
+				    lemtoh32(&rxc->erc_hash);
+				SET(m->m_pkthdr.csum_flags, M_FLOWID);
+			}
 			ml_enqueue(&ml, m);
 
 			rxr->rxr_st.packets++;
@@ -2635,7 +2807,7 @@ ena_rxeof(struct ena_rxr *rxr)
 	}
 
 	if (!ml_empty(&ml)) {
-		if (ifiq_input(&ifp->if_rcv, &ml))
+		if (ifiq_input(rxr->rxr_q->q_ifiq, &ml))
 			if_rxr_livelocked(&rxr->rxr_acct);
 	}
 
@@ -2647,7 +2819,7 @@ ena_rxeof(struct ena_rxr *rxr)
  */
 
 static struct ena_txr *
-ena_txr_alloc(struct ena_softc *sc)
+ena_txr_alloc(struct ena_softc *sc, struct ena_queue *q)
 {
 	struct ena_txr *txr;
 	struct ena_tx_slot *slot;
@@ -2655,6 +2827,7 @@ ena_txr_alloc(struct ena_softc *sc)
 
 	txr = malloc(sizeof(*txr), M_DEVBUF, M_WAITOK | M_ZERO);
 	txr->txr_sc = sc;
+	txr->txr_q = q;
 	txr->txr_ndescs = sc->sc_tx_ndescs;
 
 	/* In LLQ mode the SQ lives in device memory, not in RAM. */
@@ -2673,7 +2846,7 @@ ena_txr_alloc(struct ena_softc *sc)
 		slot = &txr->txr_slots[i];
 		if (bus_dmamap_create(sc->sc_dmat, MAXMCLBYTES,
 		    sc->sc_max_tx_segs, ENA_TXD_LEN_MASK, 0,
-		    BUS_DMA_WAITOK | BUS_DMA_64BIT, &slot->ets_map) != 0)
+		    BUS_DMA_WAITOK | sc->sc_dma64, &slot->ets_map) != 0)
 			goto free_maps;
 	}
 
@@ -2741,7 +2914,8 @@ ena_txr_init(struct ena_softc *sc, struct ena_txr *txr)
 	 * write, so NULL it away here.
 	 */
 	error = ena_aq_create_cq(sc, txr->txr_ndescs, &txr->txr_cq_ring,
-	    sizeof(struct ena_tx_cdesc), &txr->txr_cq_idx, NULL);
+	    sizeof(struct ena_tx_cdesc), txr->txr_q->q_id + 1, &txr->txr_cq_idx,
+	    NULL);
 	if (error != 0)
 		return (error);
 
@@ -2767,8 +2941,8 @@ ena_txr_init(struct ena_softc *sc, struct ena_txr *txr)
 		return (error);
 	}
 
-	/* unit is the queue index; single TX ring today. */
-	txr->txr_kstat = ena_kstat_create(sc, "txq", 0, ena_kstat_txq_tpl,
+	txr->txr_kstat = ena_kstat_create(sc, "txq", txr->txr_q->q_id,
+	    ena_kstat_txq_tpl,
 	    nitems(ena_kstat_txq_tpl), &txr->txr_st);
 
 	return (0);
@@ -2815,10 +2989,50 @@ ena_tx_req_id(uint32_t *len_ctrl, uint32_t *meta_ctrl, uint16_t req_id)
 }
 
 /*
+ * Checksum offload fields for one packet, as the stack asked for them:
+ * protocol and enable bits for the first data descriptor's meta_ctrl,
+ * and the L3 header length and offset for the meta descriptor.  The
+ * device runs in PART mode: the stack seeds the L4 checksum with the
+ * pseudo-header sum and the device adds the rest.  Returns 0 when the
+ * packet asks for no offload.
+ */
+static int
+ena_tx_csum(struct mbuf *m, uint32_t *meta_ctrl, uint32_t *meta_word2)
+{
+	struct ether_extracted ext;
+	uint16_t flags = m->m_pkthdr.csum_flags;
+	uint32_t ctrl, l3off;
+
+	if (!ISSET(flags, M_IPV4_CSUM_OUT | M_TCP_CSUM_OUT | M_UDP_CSUM_OUT))
+		return (0);
+
+	ether_extract_headers(m, &ext);
+	if (ext.ip4 == NULL)
+		return (0);
+
+	ctrl = ENA_L3_PROTO_IPV4;
+	if (ISSET(flags, M_IPV4_CSUM_OUT))
+		ctrl |= ENA_TXD_L3_CSUM_EN;
+	if (ISSET(flags, M_TCP_CSUM_OUT) && ext.tcp != NULL)
+		ctrl |= (ENA_L4_PROTO_TCP << ENA_TXD_L4_PROTO_SHIFT) |
+		    ENA_TXD_L4_CSUM_EN | ENA_TXD_L4_CSUM_PARTIAL;
+	else if (ISSET(flags, M_UDP_CSUM_OUT) && ext.udp != NULL)
+		ctrl |= (ENA_L4_PROTO_UDP << ENA_TXD_L4_PROTO_SHIFT) |
+		    ENA_TXD_L4_CSUM_EN | ENA_TXD_L4_CSUM_PARTIAL;
+
+	l3off = ETHER_HDR_LEN + (ext.evh != NULL ? ETHER_VLAN_ENCAP_LEN : 0);
+	*meta_ctrl |= ctrl;
+	*meta_word2 = ext.iphlen | (l3off << ENA_TXM_L3_HDR_OFF_SHIFT);
+	return (1);
+}
+
+/*
  * Host mode submission: one descriptor per DMA segment, written into
  * the SQ ring in RAM.  The first descriptor carries first|comp_req and
  * the req_id (the slot index), the last carries last, all carry the
  * phase.  header_length stays zero: the device parses headers itself.
+ * A packet with checksum offload gets a meta descriptor in front,
+ * which then takes the first bit.
  */
 static unsigned int
 ena_tx_submit_host(struct ena_txr *txr, struct ena_tx_slot *slot)
@@ -2828,8 +3042,27 @@ ena_tx_submit_host(struct ena_txr *txr, struct ena_tx_slot *slot)
 	bus_dmamap_t map = slot->ets_map;
 	uint32_t len_ctrl, meta_ctrl;
 	uint16_t req_id = slot - txr->txr_slots;
+	uint32_t csum_ctrl = 0, csum_word2 = 0;
+	unsigned int nmeta = 0;
 	uint64_t addr;
 	int i;
+
+	if (ena_tx_csum(slot->ets_m, &csum_ctrl, &csum_word2)) {
+		txd = &ring[txr->txr_prod & (txr->txr_ndescs - 1)];
+		len_ctrl = ENA_TXD_META_DESC | ENA_TXM_EXT_VALID |
+		    ENA_TXM_ETH_META_TYPE | ENA_TXM_META_STORE | ENA_TXD_FIRST;
+		if (txr->txr_sq_phase)
+			len_ctrl |= ENA_TXD_PHASE;
+		htolem32(&txd->etd_len_ctrl, len_ctrl);
+		htolem32(&txd->etd_meta_ctrl, 0);
+		htolem32(&txd->etd_addr_lo, csum_word2);
+		htolem32(&txd->etd_addr_hi_hdr, 0);
+
+		txr->txr_prod++;
+		if ((txr->txr_prod & (txr->txr_ndescs - 1)) == 0)
+			txr->txr_sq_phase ^= 1;
+		nmeta = 1;
+	}
 
 	for (i = 0; i < map->dm_nsegs; i++) {
 		txd = &ring[txr->txr_prod & (txr->txr_ndescs - 1)];
@@ -2840,7 +3073,10 @@ ena_tx_submit_host(struct ena_txr *txr, struct ena_tx_slot *slot)
 		meta_ctrl = 0;
 
 		if (i == 0) {
-			len_ctrl |= ENA_TXD_FIRST | ENA_TXD_COMP_REQ;
+			len_ctrl |= ENA_TXD_COMP_REQ;
+			if (nmeta == 0)
+				len_ctrl |= ENA_TXD_FIRST;
+			meta_ctrl = csum_ctrl;
 			ena_tx_req_id(&len_ctrl, &meta_ctrl, req_id);
 		}
 		if (i == map->dm_nsegs - 1)
@@ -2858,7 +3094,7 @@ ena_tx_submit_host(struct ena_txr *txr, struct ena_tx_slot *slot)
 			txr->txr_sq_phase ^= 1;
 	}
 
-	return (map->dm_nsegs);
+	return (nmeta + map->dm_nsegs);
 }
 
 /*
@@ -2906,6 +3142,7 @@ ena_tx_submit_llq(struct ena_txr *txr, struct ena_tx_slot *slot)
 	uint64_t addr;
 	unsigned int units = 0, di = 0, cap = ENA_LLQ_DESCS_BEFORE_HDR;
 	unsigned int push, skip, seglen;
+	uint32_t csum_ctrl = 0, csum_word2 = 0;
 	int i;
 
 	/*
@@ -2926,12 +3163,14 @@ ena_tx_submit_llq(struct ena_txr *txr, struct ena_tx_slot *slot)
 	m_copydata(m, 0, push, (caddr_t)entry + ENA_LLQ_HDR_OFF);
 
 	/* Every packet carries its own meta descriptor (no meta caching). */
+	ena_tx_csum(m, &csum_ctrl, &csum_word2);
 	txd = &descs[di++];
 	len_ctrl = ENA_TXD_META_DESC | ENA_TXM_EXT_VALID |
 	    ENA_TXM_ETH_META_TYPE | ENA_TXM_META_STORE | ENA_TXD_FIRST;
 	if (txr->txr_sq_phase)
 		len_ctrl |= ENA_TXD_PHASE;
 	htolem32(&txd->etd_len_ctrl, len_ctrl);
+	htolem32(&txd->etd_addr_lo, csum_word2);
 
 	/*
 	 * The first data descriptor covers the first chunk of payload
@@ -2957,7 +3196,7 @@ ena_tx_submit_llq(struct ena_txr *txr, struct ena_tx_slot *slot)
 	/* FIRST is on the meta descriptor, so never on this data one. */
 	if (txr->txr_sq_phase)
 		len_ctrl |= ENA_TXD_PHASE;
-	meta_ctrl = 0;
+	meta_ctrl = csum_ctrl;
 	ena_tx_req_id(&len_ctrl, &meta_ctrl, req_id);
 	hi_hdr = (push << ENA_TXD_HDR_LEN_SHIFT) |
 	    (ena_addr_hi(addr) & ENA_TXD_ADDR_HI_MASK);
@@ -3050,7 +3289,8 @@ ena_start(struct ifqueue *ifq)
 {
 	struct ifnet *ifp = ifq->ifq_if;
 	struct ena_softc *sc = ifp->if_softc;
-	struct ena_txr *txr = sc->sc_txr;
+	struct ena_queue *q = ifq->ifq_softc;
+	struct ena_txr *txr = q->q_txr;
 	struct ena_tx_slot *slot;
 	struct mbuf *m;
 	unsigned int free, post = 0;
@@ -3066,9 +3306,13 @@ ena_start(struct ifqueue *ifq)
 	 * the PREWRITE before the doorbell lives in ena_tx_kick_host().
 	 */
 	for (;;) {
-		/* One spare slot distinguishes a full ring from empty. */
+		/*
+		 * One spare slot distinguishes a full ring from empty; a
+		 * packet takes up to ENA_TX_NSEGS segments plus a meta
+		 * descriptor.
+		 */
 		free = txr->txr_ndescs - 1 - txr->txr_used;
-		if (free < ENA_TX_NSEGS) {
+		if (free < ENA_TX_NSEGS + 1) {
 			txr->txr_st.stalls++;
 			ifq_set_oactive(ifq);
 			break;
@@ -3122,7 +3366,6 @@ static void
 ena_txeof(struct ena_txr *txr)
 {
 	struct ena_softc *sc = txr->txr_sc;
-	struct ifnet *ifp = &sc->sc_ac.ac_if;
 	struct ena_tx_cdesc *ring = ENA_DMA_KVA(&txr->txr_cq_ring);
 	struct ena_tx_cdesc *txc;
 	struct ena_tx_slot *slot;
@@ -3177,8 +3420,8 @@ ena_txeof(struct ena_txr *txr)
 		done = 1;
 	}
 
-	if (done && ifq_is_oactive(&ifp->if_snd))
-		ifq_restart(&ifp->if_snd);
+	if (done && ifq_is_oactive(txr->txr_q->q_ifq))
+		ifq_restart(txr->txr_q->q_ifq);
 }
 
 /*
@@ -3203,12 +3446,197 @@ ena_txr_stalled(struct ena_txr *txr)
  * ifnet glue.
  */
 
+/*
+ * Hand the interface MTU to the device and size the RX buffers for
+ * it.  rxeof chains the buffers of a frame, so 2k clusters serve as
+ * long as the frame fits the device's per-frame descriptor limit;
+ * past that the buffer doubles until it does.  A reset forgets the
+ * MTU, and every bring-up comes through here.
+ */
+static int
+ena_set_mtu(struct ena_softc *sc)
+{
+	struct ifnet *ifp = &sc->sc_ac.ac_if;
+	struct ena_feat_mtu mtu;
+	unsigned int frame, len;
+
+	frame = ifp->if_mtu + ETHER_HDR_LEN + ETHER_VLAN_ENCAP_LEN;
+	for (len = MCLBYTES; len < MAXMCLBYTES &&
+	    howmany(frame, len) > sc->sc_max_rx_segs; len *= 2)
+		;
+	sc->sc_rx_buf_len = len;
+
+	memset(&mtu, 0, sizeof(mtu));
+	htolem32(&mtu.emtu_mtu, ifp->if_mtu);
+	return (ena_aq_set_feature(sc, ENA_FEAT_MTU, 0, &mtu, sizeof(mtu)));
+}
+
+/*
+ * SET_FEATURE with a control buffer: the inline part carries the
+ * selector, the bulk travels in sc_rss_buf at the given offset.
+ */
+static int
+ena_aq_set_feature_ctrl(struct ena_softc *sc, uint8_t id, const void *buf,
+    size_t len, bus_size_t off, size_t ctrl_len)
+{
+	union ena_aq_cmd cmd;
+
+	KASSERT(len <= sizeof(cmd.aqc_feat.afc_data));
+
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.aqc_feat.afc_opcode = ENA_AQ_OP_SET_FEATURE;
+	cmd.aqc_feat.afc_flags = ENA_AQD_F_CTRL_DATA_INDIRECT;
+	cmd.aqc_feat.afc_feature_id = id;
+	htolem32(&cmd.aqc_feat.afc_ctrl_len, ctrl_len);
+	ena_set_mem_addr(&cmd.aqc_feat.afc_ctrl_addr,
+	    ENA_DMA_DVA(&sc->sc_rss_buf) + off);
+	memcpy(cmd.aqc_feat.afc_data, buf, len);
+
+	return (ena_aq_exec(sc, &cmd, NULL));
+}
+
+/*
+ * Spread received flows over the queues: Toeplitz with the system key
+ * from stoeplitz, hashing addresses and ports, and an indirection
+ * table that deals the RX SQs out round-robin.  The device puts the
+ * hash in every completion and ena_rxeof() passes it on as the flow
+ * id.  A step the device lacks or refuses keeps its default; with a
+ * single queue there is nothing to steer.
+ */
+static void
+ena_rss_config(struct ena_softc *sc)
+{
+	struct ena_feat_rss_func func;
+	struct ena_feat_rss_input input;
+	struct ena_feat_rss_table table;
+	struct ena_rss_key *key;
+	struct ena_rss_fields *fld;
+	struct ena_rss_entry *tbl;
+	caddr_t buf;
+	unsigned int i;
+	uint16_t f;
+
+	if (sc->sc_nqueues < 2 || ENA_DMA_LEN(&sc->sc_rss_buf) == 0)
+		return;
+
+	buf = ENA_DMA_KVA(&sc->sc_rss_buf);
+	memset(buf, 0, ENA_DMA_LEN(&sc->sc_rss_buf));
+
+	key = (struct ena_rss_key *)(buf + ENA_RSS_KEY_OFF);
+	htolem32(&key->erk_key_parts, ENA_RSS_KEY_WORDS);
+	stoeplitz_to_key(key->erk_key, sizeof(key->erk_key));
+
+	fld = (struct ena_rss_fields *)(buf + ENA_RSS_FIELDS_OFF);
+	for (i = 0; i < ENA_RSS_PROTO_NUM; i++) {
+		switch (i) {
+		case ENA_RSS_PROTO_TCP4:
+		case ENA_RSS_PROTO_UDP4:
+		case ENA_RSS_PROTO_TCP6:
+		case ENA_RSS_PROTO_UDP6:
+			f = ENA_RSS_L3_SA | ENA_RSS_L3_DA |
+			    ENA_RSS_L4_SP | ENA_RSS_L4_DP;
+			break;
+		case ENA_RSS_PROTO_IP4:
+		case ENA_RSS_PROTO_IP6:
+		case ENA_RSS_PROTO_IP4_FRAG:
+			f = ENA_RSS_L3_SA | ENA_RSS_L3_DA;
+			break;
+		default:
+			f = 0;
+			break;
+		}
+		/* Row 1 of the four is the selected set. */
+		htolem16(&fld->erf_proto[1][i].fields, f);
+	}
+
+	tbl = (struct ena_rss_entry *)(buf + ENA_RSS_TABLE_OFF);
+	for (i = 0; i < ENA_RSS_TABLE_SIZE; i++)
+		htolem16(&tbl[i].ere_sq_idx,
+		    sc->sc_queues[i % sc->sc_nqueues].q_rxr->rxr_sq_idx);
+
+	ENA_DMA_SYNC(sc, &sc->sc_rss_buf, BUS_DMASYNC_PREWRITE);
+
+	if (ISSET(sc->sc_supported_features,
+	    1U << ENA_FEAT_RSS_HASH_FUNCTION)) {
+		memset(&func, 0, sizeof(func));
+		htolem32(&func.erf_selected, 1U << ENA_RSS_TOEPLITZ);
+		if (ena_aq_set_feature_ctrl(sc, ENA_FEAT_RSS_HASH_FUNCTION,
+		    &func, sizeof(func), ENA_RSS_KEY_OFF, sizeof(*key)) != 0)
+			printf("%s: unable to set RSS hash function\n",
+			    DEVNAME(sc));
+	}
+
+	if (ISSET(sc->sc_supported_features,
+	    1U << ENA_FEAT_RSS_HASH_INPUT)) {
+		memset(&input, 0, sizeof(input));
+		htolem16(&input.eri_enabled_sort,
+		    ENA_RSS_L3_SORT | ENA_RSS_L4_SORT);
+		if (ena_aq_set_feature_ctrl(sc, ENA_FEAT_RSS_HASH_INPUT,
+		    &input, sizeof(input), ENA_RSS_FIELDS_OFF,
+		    sizeof(*fld)) != 0)
+			printf("%s: unable to set RSS hash input\n",
+			    DEVNAME(sc));
+	}
+
+	if (ISSET(sc->sc_supported_features,
+	    1U << ENA_FEAT_RSS_INDIRECTION_TABLE)) {
+		memset(&table, 0, sizeof(table));
+		htolem16(&table.ert_size, ENA_RSS_TABLE_LOG);
+		htolem32(&table.ert_inline_index, 0xffffffff);
+		if (ena_aq_set_feature_ctrl(sc, ENA_FEAT_RSS_INDIRECTION_TABLE,
+		    &table, sizeof(table), ENA_RSS_TABLE_OFF,
+		    ENA_RSS_TABLE_SIZE * sizeof(*tbl)) != 0)
+			printf("%s: unable to set RSS indirection table\n",
+			    DEVNAME(sc));
+	}
+}
+
+/* Release whatever ring memory the queues hold. */
+static void
+ena_queues_free(struct ena_softc *sc)
+{
+	struct ena_queue *q;
+	unsigned int i;
+
+	for (i = 0; i < sc->sc_nqueues; i++) {
+		q = &sc->sc_queues[i];
+		if (q->q_txr != NULL) {
+			ena_txr_free(sc, q->q_txr);
+			q->q_txr = NULL;
+		}
+		if (q->q_rxr != NULL) {
+			ena_rxr_free(sc, q->q_rxr);
+			q->q_rxr = NULL;
+		}
+	}
+}
+
+static int
+ena_rxrinfo(struct ena_softc *sc, struct if_rxrinfo *ifri)
+{
+	struct if_rxring_info *ifrs;
+	unsigned int i;
+	int error;
+
+	ifrs = mallocarray(sc->sc_nqueues, sizeof(*ifrs), M_TEMP,
+	    M_WAITOK | M_ZERO);
+	for (i = 0; i < sc->sc_nqueues; i++) {
+		snprintf(ifrs[i].ifr_name, sizeof(ifrs[i].ifr_name), "%u", i);
+		ifrs[i].ifr_size = sc->sc_rx_buf_len;
+		ifrs[i].ifr_info = sc->sc_queues[i].q_rxr->rxr_acct;
+	}
+	error = if_rxr_info_ioctl(ifri, sc->sc_nqueues, ifrs);
+	free(ifrs, M_TEMP, sc->sc_nqueues * sizeof(*ifrs));
+
+	return (error);
+}
+
 static int
 ena_up(struct ena_softc *sc)
 {
 	struct ifnet *ifp = &sc->sc_ac.ac_if;
-	struct ena_rxr *rxr;
-	struct ena_txr *txr;
+	struct ena_queue *q;
+	unsigned int i;
 	int error = EIO;
 
 	rw_enter_write(&sc->sc_cfg_lock);
@@ -3232,25 +3660,38 @@ ena_up(struct ena_softc *sc)
 		goto unlock;
 	}
 
-	/* Allocation first: it is the only step that is allowed to sleep. */
-	rxr = ena_rxr_alloc(sc);
-	if (rxr == NULL) {
-		error = ENOMEM;
+	error = ena_set_mtu(sc);
+	if (error != 0)
 		goto unlock;
-	}
-	txr = ena_txr_alloc(sc);
-	if (txr == NULL) {
-		error = ENOMEM;
-		goto free_rxr;
+	error = EIO;
+
+	/* Allocation first: it is the only step that is allowed to sleep. */
+	for (i = 0; i < sc->sc_nqueues; i++) {
+		q = &sc->sc_queues[i];
+		q->q_rxr = ena_rxr_alloc(sc, q);
+		q->q_txr = q->q_rxr != NULL ? ena_txr_alloc(sc, q) : NULL;
+		if (q->q_txr == NULL) {
+			error = ENOMEM;
+			goto free_rings;
+		}
 	}
 
-	if (ena_rxr_init(sc, rxr) != 0)
-		goto free_txr;
-	if (ena_txr_init(sc, txr) != 0)
-		goto deinit_rxr;
+	for (i = 0; i < sc->sc_nqueues; i++) {
+		q = &sc->sc_queues[i];
+		/*
+		 * TX before RX, as in the Linux driver: on c9g an RX queue
+		 * that is created again ahead of its TX queue drops each
+		 * frame until the next device reset.
+		 */
+		if (ena_txr_init(sc, q->q_txr) != 0)
+			goto deinit_rings;
+		if (ena_rxr_init(sc, q->q_rxr) != 0) {
+			ena_txr_deinit(sc, q->q_txr);
+			goto deinit_rings;
+		}
+	}
 
-	sc->sc_rxr = rxr;
-	sc->sc_txr = txr;
+	ena_rss_config(sc);
 	sc->sc_tx_ops = sc->sc_llq_on ? &ena_tx_ops_llq : &ena_tx_ops_host;
 
 	sc->sc_keepalive_ts = getuptime();
@@ -3259,19 +3700,21 @@ ena_up(struct ena_softc *sc)
 	SET(ifp->if_flags, IFF_RUNNING);
 	timeout_add_sec(&sc->sc_watchdog_tmo, 1);
 
-	/* Arm the IO vector last, when there is something to handle. */
-	ena_wr(sc, rxr->rxr_unmask_off,
-	    ENA_INTR_CTRL_UNMASK | ENA_INTR_CTRL_NO_MOD);
+	/* Arm the IO vectors last, when there is something to handle. */
+	for (i = 0; i < sc->sc_nqueues; i++)
+		ena_wr(sc, sc->sc_queues[i].q_rxr->rxr_unmask_off,
+		    ENA_INTR_CTRL_UNMASK | ENA_INTR_CTRL_NO_MOD);
 
 	rw_exit_write(&sc->sc_cfg_lock);
 	return (ENETRESET);
 
-deinit_rxr:
-	ena_rxr_deinit(sc, rxr);
-free_txr:
-	ena_txr_free(sc, txr);
-free_rxr:
-	ena_rxr_free(sc, rxr);
+deinit_rings:
+	while (i-- > 0) {
+		ena_txr_deinit(sc, sc->sc_queues[i].q_txr);
+		ena_rxr_deinit(sc, sc->sc_queues[i].q_rxr);
+	}
+free_rings:
+	ena_queues_free(sc);
 unlock:
 	rw_exit_write(&sc->sc_cfg_lock);
 	return (error);
@@ -3281,8 +3724,8 @@ static int
 ena_down(struct ena_softc *sc)
 {
 	struct ifnet *ifp = &sc->sc_ac.ac_if;
-	struct ena_rxr *rxr = sc->sc_rxr;
-	struct ena_txr *txr = sc->sc_txr;
+	struct ena_queue *q;
+	unsigned int i;
 
 	rw_enter_write(&sc->sc_cfg_lock);
 	CLR(ifp->if_flags, IFF_RUNNING);
@@ -3298,19 +3741,24 @@ ena_down(struct ena_softc *sc)
 	timeout_del_barrier(&sc->sc_watchdog_tmo);
 
 	/* Barriers first, teardown second. */
-	intr_barrier(sc->sc_ih_queue);
-	ifq_barrier(&ifp->if_snd);
-	timeout_del_barrier(&rxr->rxr_refill);
+	for (i = 0; i < sc->sc_nqueues; i++) {
+		q = &sc->sc_queues[i];
+		intr_barrier(q->q_ih);
+		ifq_barrier(q->q_ifq);
+		timeout_del_barrier(&q->q_rxr->rxr_refill);
+	}
 
-	ena_txr_deinit(sc, txr);
-	ena_rxr_deinit(sc, rxr);
-	sc->sc_rxr = NULL;
-	sc->sc_txr = NULL;
-	ena_rxr_free(sc, rxr);
-	ena_txr_free(sc, txr);
+	for (i = 0; i < sc->sc_nqueues; i++) {
+		q = &sc->sc_queues[i];
+		ena_txr_deinit(sc, q->q_txr);
+		ena_rxr_deinit(sc, q->q_rxr);
+	}
+	ena_queues_free(sc);
 
-	ifq_purge(&ifp->if_snd);
-	ifq_clr_oactive(&ifp->if_snd);
+	for (i = 0; i < sc->sc_nqueues; i++) {
+		ifq_purge(sc->sc_queues[i].q_ifq);
+		ifq_clr_oactive(sc->sc_queues[i].q_ifq);
+	}
 
 	rw_exit_write(&sc->sc_cfg_lock);
 	NET_LOCK();
@@ -3341,6 +3789,20 @@ ena_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
 				error = ena_down(sc);
 		}
 		break;
+	case SIOCSIFMTU:
+		if (ifr->ifr_mtu < ETHERMIN || ifr->ifr_mtu > ifp->if_hardmtu) {
+			error = EINVAL;
+			break;
+		}
+		if (ifr->ifr_mtu == ifp->if_mtu)
+			break;
+		ifp->if_mtu = ifr->ifr_mtu;
+		/* The RX buffers are sized for the MTU: rebuild the rings. */
+		if (ISSET(ifp->if_flags, IFF_RUNNING)) {
+			ena_down(sc);
+			error = ena_up(sc);
+		}
+		break;
 	case SIOCGIFMEDIA:
 	case SIOCSIFMEDIA:
 		error = ifmedia_ioctl(ifp, ifr, &sc->sc_media, cmd);
@@ -3348,15 +3810,14 @@ ena_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
 	case SIOCGIFRXR:
 		/*
 		 * IFF_RUNNING is cleared while NET_LOCK is still held,
-		 * so under it the check also guarantees sc_rxr is not
+		 * so under it the check also guarantees the rings are not
 		 * being torn down in ena_down's unlocked window.
 		 */
 		if (!ISSET(ifp->if_flags, IFF_RUNNING))
 			error = ENOTTY;
 		else {
-			error = if_rxr_ioctl((struct if_rxrinfo *)
-			    ifr->ifr_data, NULL, sc->sc_rx_buf_len,
-			    &sc->sc_rxr->rxr_acct);
+			error = ena_rxrinfo(sc,
+			    (struct if_rxrinfo *)ifr->ifr_data);
 		}
 		break;
 	default:
@@ -3413,7 +3874,8 @@ ena_watchdog_tick(void *xsc)
 {
 	struct ena_softc *sc = xsc;
 	struct ifnet *ifp = &sc->sc_ac.ac_if;
-	struct ena_txr *txr = sc->sc_txr;
+	struct ena_txr *txr;
+	unsigned int i;
 
 	if (!ISSET(ifp->if_flags, IFF_RUNNING))
 		return;
@@ -3434,8 +3896,13 @@ ena_watchdog_tick(void *xsc)
 	} else
 		sc->sc_debug_reset = 0;
 
-	if (txr != NULL && ena_txr_stalled(txr))
-		ena_reset_request(sc, ENA_RESET_MISS_TX_CMPL);
+	for (i = 0; i < sc->sc_nqueues; i++) {
+		txr = sc->sc_queues[i].q_txr;
+		if (txr != NULL && ena_txr_stalled(txr)) {
+			ena_reset_request(sc, ENA_RESET_MISS_TX_CMPL);
+			break;
+		}
+	}
 
 	/*
 	 * Refresh the device counters for the basic/eni kstats.  The work
