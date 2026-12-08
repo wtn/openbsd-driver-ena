@@ -433,6 +433,7 @@ struct ena_softc {
 	uint32_t		 sc_max_tx_sq_depth;
 	uint32_t		 sc_max_rx_sq_depth;
 	uint16_t		 sc_max_tx_segs;
+	uint16_t		 sc_max_rx_segs;	/* RX descriptors per frame */
 	uint16_t		 sc_tx_max_hdr;	/* LLQ push limit, bytes */
 
 	/* IO rings, allocated on up, freed on down. */
@@ -600,6 +601,7 @@ static void	ena_arm(struct ena_softc *);
 static int	ena_intr_admin(void *);
 static int	ena_intr_queue(void *);
 
+static int	ena_set_mtu(struct ena_softc *);
 static int	ena_up(struct ena_softc *);
 static int	ena_down(struct ena_softc *);
 static int	ena_ioctl(struct ifnet *, u_long, caddr_t);
@@ -822,11 +824,8 @@ ena_attach(struct device *parent, struct device *self, void *aux)
 	ifp->if_xflags = IFXF_MPSAFE;
 	ifp->if_ioctl = ena_ioctl;
 	ifp->if_qstart = ena_start;
-	/*
-	 * Anything beyond 1500 needs SET_FEATURE(MTU) on the device;
-	 * jumbo support is deliberately out of the MVP scope.
-	 */
-	ifp->if_hardmtu = MIN(ETHERMTU, sc->sc_max_mtu);
+	/* ena_up() hands the MTU to the device with SET_FEATURE(MTU). */
+	ifp->if_hardmtu = MAX(ETHERMTU, sc->sc_max_mtu);
 	ifq_init_maxlen(&ifp->if_snd, sc->sc_tx_ndescs);
 
 	ifmedia_init(&sc->sc_media, 0, ena_media_change, ena_media_status);
@@ -1507,6 +1506,8 @@ ena_get_queue_limits(struct ena_softc *sc)
 		sc->sc_max_rx_sq_depth = lemtoh32(&ext.emqe_max_rx_sq_depth);
 		sc->sc_max_tx_segs =
 		    lemtoh16(&ext.emqe_max_per_packet_tx_descs);
+		sc->sc_max_rx_segs =
+		    lemtoh16(&ext.emqe_max_per_packet_rx_descs);
 		sc->sc_tx_max_hdr = lemtoh32(&ext.emqe_max_tx_header_size);
 	} else {
 		struct ena_feat_max_queues legacy;
@@ -1520,12 +1521,16 @@ ena_get_queue_limits(struct ena_softc *sc)
 		sc->sc_max_rx_sq_depth = lemtoh32(&legacy.emq_max_sq_depth);
 		sc->sc_max_tx_segs =
 		    lemtoh16(&legacy.emq_max_packet_tx_descs);
+		sc->sc_max_rx_segs =
+		    lemtoh16(&legacy.emq_max_packet_rx_descs);
 		sc->sc_tx_max_hdr = lemtoh32(&legacy.emq_max_header_size);
 	}
 
 	/* Clamp the device facts to what the data path can actually use. */
 	if (sc->sc_max_tx_segs == 0 || sc->sc_max_tx_segs > ENA_TX_NSEGS)
 		sc->sc_max_tx_segs = ENA_TX_NSEGS;
+	if (sc->sc_max_rx_segs == 0)
+		sc->sc_max_rx_segs = 1;
 	/*
 	 * sc_tx_max_hdr is clamped in ena_dev_init() once negotiation
 	 * has reported the LLQ entry size the inline header rides in.
@@ -3203,6 +3208,31 @@ ena_txr_stalled(struct ena_txr *txr)
  * ifnet glue.
  */
 
+/*
+ * Hand the interface MTU to the device and size the RX buffers for
+ * it.  rxeof chains the buffers of a frame, so 2k clusters serve as
+ * long as the frame fits the device's per-frame descriptor limit;
+ * past that the buffer doubles until it does.  A reset forgets the
+ * MTU, and every bring-up comes through here.
+ */
+static int
+ena_set_mtu(struct ena_softc *sc)
+{
+	struct ifnet *ifp = &sc->sc_ac.ac_if;
+	struct ena_feat_mtu mtu;
+	unsigned int frame, len;
+
+	frame = ifp->if_mtu + ETHER_HDR_LEN + ETHER_VLAN_ENCAP_LEN;
+	for (len = MCLBYTES; len < MAXMCLBYTES &&
+	    howmany(frame, len) > sc->sc_max_rx_segs; len *= 2)
+		;
+	sc->sc_rx_buf_len = len;
+
+	memset(&mtu, 0, sizeof(mtu));
+	htolem32(&mtu.emtu_mtu, ifp->if_mtu);
+	return (ena_aq_set_feature(sc, ENA_FEAT_MTU, 0, &mtu, sizeof(mtu)));
+}
+
 static int
 ena_up(struct ena_softc *sc)
 {
@@ -3231,6 +3261,11 @@ ena_up(struct ena_softc *sc)
 		error = EBUSY;
 		goto unlock;
 	}
+
+	error = ena_set_mtu(sc);
+	if (error != 0)
+		goto unlock;
+	error = EIO;
 
 	/* Allocation first: it is the only step that is allowed to sleep. */
 	rxr = ena_rxr_alloc(sc);
@@ -3339,6 +3374,20 @@ ena_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
 		} else {
 			if (ISSET(ifp->if_flags, IFF_RUNNING))
 				error = ena_down(sc);
+		}
+		break;
+	case SIOCSIFMTU:
+		if (ifr->ifr_mtu < ETHERMIN || ifr->ifr_mtu > ifp->if_hardmtu) {
+			error = EINVAL;
+			break;
+		}
+		if (ifr->ifr_mtu == ifp->if_mtu)
+			break;
+		ifp->if_mtu = ifr->ifr_mtu;
+		/* The RX buffers are sized for the MTU: rebuild the rings. */
+		if (ISSET(ifp->if_flags, IFF_RUNNING)) {
+			ena_down(sc);
+			error = ena_up(sc);
 		}
 		break;
 	case SIOCGIFMEDIA:
