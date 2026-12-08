@@ -327,8 +327,11 @@ struct ena_create_sq_resp {
 #define ENA_FEAT_HW_HINTS		3
 #define ENA_FEAT_LLQ			4
 #define ENA_FEAT_MAX_QUEUES_EXT		7
+#define ENA_FEAT_RSS_HASH_FUNCTION	10
 #define ENA_FEAT_STATELESS_OFFLOAD	11
+#define ENA_FEAT_RSS_INDIRECTION_TABLE	12
 #define ENA_FEAT_MTU			14
+#define ENA_FEAT_RSS_HASH_INPUT		18
 #define ENA_FEAT_AENQ_CONFIG		26
 #define ENA_FEAT_LINK_CONFIG		27
 #define ENA_FEAT_HOST_ATTR_CONFIG	28
@@ -379,6 +382,69 @@ struct ena_feat_max_queues {
 	uint32_t		 emq_max_header_size;
 	uint16_t		 emq_max_packet_tx_descs;
 	uint16_t		 emq_max_packet_rx_descs;
+} __packed;
+
+/*
+ * RSS.  The hash key, the per-protocol hash fields and the indirection
+ * table travel in a control buffer; the inline part of the command
+ * carries the selectors.  Indirection table entries name RX SQs.
+ */
+#define ENA_RSS_TOEPLITZ		1
+#define ENA_RSS_KEY_WORDS		10
+#define ENA_RSS_PROTO_NUM		16
+#define ENA_RSS_PROTO_TCP4		0
+#define ENA_RSS_PROTO_UDP4		1
+#define ENA_RSS_PROTO_TCP6		2
+#define ENA_RSS_PROTO_UDP6		3
+#define ENA_RSS_PROTO_IP4		4
+#define ENA_RSS_PROTO_IP6		5
+#define ENA_RSS_PROTO_IP4_FRAG		6
+#define ENA_RSS_L3_DA			(1U << 2)
+#define ENA_RSS_L3_SA			(1U << 3)
+#define ENA_RSS_L4_DP			(1U << 4)
+#define ENA_RSS_L4_SP			(1U << 5)
+#define ENA_RSS_L3_SORT			(1U << 1)
+#define ENA_RSS_L4_SORT			(1U << 2)
+
+/* RSS_HASH_FUNCTION (set): inline selector, key in the control buffer */
+struct ena_feat_rss_func {
+	uint32_t		 erf_supported;
+	uint32_t		 erf_selected;	/* 1 << ENA_RSS_TOEPLITZ */
+	uint32_t		 erf_init_val;
+} __packed;
+
+struct ena_rss_key {
+	uint32_t		 erk_key_parts;
+	uint32_t		 erk_rsvd;
+	uint32_t		 erk_key[ENA_RSS_KEY_WORDS];
+} __packed;
+
+/* RSS_HASH_INPUT (set): inline sort flags, fields in the control buffer */
+struct ena_feat_rss_input {
+	uint16_t		 eri_supported_sort;
+	uint16_t		 eri_enabled_sort;
+} __packed;
+
+struct ena_rss_fields {
+	struct {
+		uint16_t	 fields;
+		uint16_t	 rsvd;
+	}			 erf_proto[4][ENA_RSS_PROTO_NUM];	/* [1] selected */
+} __packed;
+
+/* RSS_INDIRECTION_TABLE (set): log2 size inline, entries in the buffer */
+struct ena_feat_rss_table {
+	uint16_t		 ert_min_size;
+	uint16_t		 ert_max_size;
+	uint16_t		 ert_size;	/* log2 */
+	uint8_t			 ert_flags;
+	uint8_t			 ert_rsvd;
+	uint32_t		 ert_inline_index;	/* ~0: none */
+} __packed;
+
+struct ena_rss_entry {
+	uint16_t		 ere_sq_idx;
+	uint16_t		 ere_rsvd;
 } __packed;
 
 /* MTU (set), excludes L2 */
