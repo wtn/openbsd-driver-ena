@@ -381,6 +381,23 @@ struct ena_feat_max_queues {
 	uint16_t		 emq_max_packet_rx_descs;
 } __packed;
 
+/* STATELESS_OFFLOAD (get) */
+struct ena_feat_offload {
+	uint32_t		 efo_tx;
+	uint32_t		 efo_rx_supported;
+	uint32_t		 efo_rx_enabled;
+} __packed;
+
+#define ENA_OFFLOAD_TX_L3_IPV4		(1U << 0)	/* efo_tx */
+#define ENA_OFFLOAD_TX_L4_IPV4_PART	(1U << 1)
+#define ENA_OFFLOAD_RX_L3_IPV4		(1U << 0)	/* efo_rx_supported */
+#define ENA_OFFLOAD_RX_L4_IPV4		(1U << 1)
+
+/* Protocol indexes in the TX descriptor and RX completion. */
+#define ENA_L3_PROTO_IPV4		8
+#define ENA_L4_PROTO_TCP		12
+#define ENA_L4_PROTO_UDP		13
+
 /* MTU (set), excludes L2 */
 struct ena_feat_mtu {
 	uint32_t		 emtu_mtu;
@@ -544,7 +561,14 @@ struct ena_rx_desc {
 	uint16_t		 erd_rsvd2;
 } __packed __aligned(8);
 
+#define ENA_RXC_L3_PROTO_MASK		0x1f
 #define ENA_RXC_MBZ7			(1U << 7)
+#define ENA_RXC_L4_PROTO_SHIFT		8
+#define ENA_RXC_L4_PROTO_MASK		(0x1fU << 8)
+#define ENA_RXC_L3_CSUM_ERR		(1U << 13)
+#define ENA_RXC_L4_CSUM_ERR		(1U << 14)
+#define ENA_RXC_IPV4_FRAG		(1U << 15)
+#define ENA_RXC_L4_CSUM_CHECKED		(1U << 16)
 #define ENA_RXC_MBZ17			(1U << 17)
 #define ENA_RXC_PHASE			(1U << 24)
 #define ENA_RXC_FIRST			(1U << 26)
@@ -592,7 +616,11 @@ struct ena_rx_cdesc {
 #define ENA_TXD_LAST			(1U << 27)
 #define ENA_TXD_COMP_REQ		(1U << 28)
 
-#define ENA_TXD_DF			(1U << 4)	/* etd_meta_ctrl */
+#define ENA_TXD_L3_PROTO_MASK		0xf		/* etd_meta_ctrl */
+#define ENA_TXD_DF			(1U << 4)
+#define ENA_TXD_L4_PROTO_SHIFT		8
+#define ENA_TXD_L3_CSUM_EN		(1U << 13)
+#define ENA_TXD_L4_CSUM_EN		(1U << 14)
 #define ENA_TXD_L4_CSUM_PARTIAL		(1U << 17)
 #define ENA_TXD_REQ_ID_LO_SHIFT		22		/* req_id 9:0 */
 
@@ -617,6 +645,7 @@ struct ena_tx_desc {
 #define ENA_TXM_EXT_VALID		(1U << 14)	/* etd_len_ctrl */
 #define ENA_TXM_ETH_META_TYPE		(1U << 20)
 #define ENA_TXM_META_STORE		(1U << 21)
+#define ENA_TXM_L3_HDR_OFF_SHIFT	8		/* etd_addr_lo */
 
 /* One 8-byte completion per packet, carrying its req_id. */
 #define ENA_TXC_F_PHASE			(1U << 0)

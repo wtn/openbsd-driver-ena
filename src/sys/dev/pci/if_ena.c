@@ -430,6 +430,8 @@ struct ena_softc {
 	uint32_t		 sc_supported_features;
 	uint32_t		 sc_capabilities;
 	uint32_t		 sc_max_mtu;
+	uint32_t		 sc_offload_tx;	/* STATELESS_OFFLOAD bits */
+	uint32_t		 sc_offload_rx;
 	uint32_t		 sc_max_tx_sq_depth;
 	uint32_t		 sc_max_rx_sq_depth;
 	uint16_t		 sc_max_tx_segs;
@@ -570,6 +572,7 @@ static int	ena_rxr_init(struct ena_softc *, struct ena_rxr *);
 static void	ena_rxr_deinit(struct ena_softc *, struct ena_rxr *);
 static void	ena_rxfill(struct ena_rxr *);
 static void	ena_rxrefill(void *);
+static void	ena_rx_csum(struct ena_softc *, struct mbuf *, uint32_t);
 static void	ena_rxeof(struct ena_rxr *);
 
 static struct ena_txr *
@@ -578,6 +581,7 @@ static void	ena_txr_free(struct ena_softc *, struct ena_txr *);
 static int	ena_txr_init(struct ena_softc *, struct ena_txr *);
 static void	ena_txr_deinit(struct ena_softc *, struct ena_txr *);
 static int	ena_load_mbuf(struct ena_txr *, bus_dmamap_t, struct mbuf *);
+static int	ena_tx_csum(struct mbuf *, uint32_t *, uint32_t *);
 static unsigned int
 		ena_tx_submit_host(struct ena_txr *, struct ena_tx_slot *);
 static unsigned int
@@ -827,6 +831,10 @@ ena_attach(struct device *parent, struct device *self, void *aux)
 	 * jumbo support is deliberately out of the MVP scope.
 	 */
 	ifp->if_hardmtu = MIN(ETHERMTU, sc->sc_max_mtu);
+	if (ISSET(sc->sc_offload_tx, ENA_OFFLOAD_TX_L3_IPV4))
+		ifp->if_capabilities |= IFCAP_CSUM_IPv4;
+	if (ISSET(sc->sc_offload_tx, ENA_OFFLOAD_TX_L4_IPV4_PART))
+		ifp->if_capabilities |= IFCAP_CSUM_TCPv4 | IFCAP_CSUM_UDPv4;
 	ifq_init_maxlen(&ifp->if_snd, sc->sc_tx_ndescs);
 
 	ifmedia_init(&sc->sc_media, 0, ena_media_change, ena_media_status);
@@ -1481,6 +1489,19 @@ ena_get_device_attributes(struct ena_softc *sc, uint8_t *enaddr)
 	sc->sc_supported_features = lemtoh32(&attr.eda_supported_features);
 	sc->sc_capabilities = lemtoh32(&attr.eda_capabilities);
 	sc->sc_max_mtu = lemtoh32(&attr.eda_max_mtu);
+
+	sc->sc_offload_tx = sc->sc_offload_rx = 0;
+	if (ISSET(sc->sc_supported_features,
+	    1U << ENA_FEAT_STATELESS_OFFLOAD)) {
+		struct ena_feat_offload off;
+
+		/* Optional: without it the stack does the checksums. */
+		if (ena_aq_get_feature(sc, ENA_FEAT_STATELESS_OFFLOAD, 0,
+		    &off, sizeof(off)) == 0) {
+			sc->sc_offload_tx = lemtoh32(&off.efo_tx);
+			sc->sc_offload_rx = lemtoh32(&off.efo_rx_supported);
+		}
+	}
 
 	return (0);
 }
@@ -2539,6 +2560,36 @@ ena_rxrefill(void *xrxr)
 	ena_rxfill(xrxr);
 }
 
+/*
+ * Pass the device's checksum verdict to the stack.  Only good results
+ * are reported; a bad or unchecked sum is left for the stack to verify
+ * in software.
+ */
+static void
+ena_rx_csum(struct ena_softc *sc, struct mbuf *m, uint32_t status)
+{
+	if ((status & ENA_RXC_L3_PROTO_MASK) != ENA_L3_PROTO_IPV4)
+		return;
+
+	if (ISSET(sc->sc_offload_rx, ENA_OFFLOAD_RX_L3_IPV4) &&
+	    !ISSET(status, ENA_RXC_L3_CSUM_ERR))
+		SET(m->m_pkthdr.csum_flags, M_IPV4_CSUM_IN_OK);
+
+	if (!ISSET(sc->sc_offload_rx, ENA_OFFLOAD_RX_L4_IPV4) ||
+	    !ISSET(status, ENA_RXC_L4_CSUM_CHECKED) ||
+	    ISSET(status, ENA_RXC_IPV4_FRAG | ENA_RXC_L4_CSUM_ERR))
+		return;
+
+	switch ((status & ENA_RXC_L4_PROTO_MASK) >> ENA_RXC_L4_PROTO_SHIFT) {
+	case ENA_L4_PROTO_TCP:
+		SET(m->m_pkthdr.csum_flags, M_TCP_CSUM_IN_OK);
+		break;
+	case ENA_L4_PROTO_UDP:
+		SET(m->m_pkthdr.csum_flags, M_UDP_CSUM_IN_OK);
+		break;
+	}
+}
+
 static void
 ena_rxeof(struct ena_rxr *rxr)
 {
@@ -2616,6 +2667,7 @@ ena_rxeof(struct ena_rxr *rxr)
 		if (ISSET(status, ENA_RXC_LAST)) {
 			m = rxr->rxr_m_head;
 			m->m_pkthdr.len = rxr->rxr_m_len;
+			ena_rx_csum(sc, m, status);
 			ml_enqueue(&ml, m);
 
 			rxr->rxr_st.packets++;
@@ -2815,10 +2867,50 @@ ena_tx_req_id(uint32_t *len_ctrl, uint32_t *meta_ctrl, uint16_t req_id)
 }
 
 /*
+ * Checksum offload fields for one packet, as the stack asked for them:
+ * protocol and enable bits for the first data descriptor's meta_ctrl,
+ * and the L3 header length and offset for the meta descriptor.  The
+ * device runs in PART mode: the stack seeds the L4 checksum with the
+ * pseudo-header sum and the device adds the rest.  Returns 0 when the
+ * packet asks for no offload.
+ */
+static int
+ena_tx_csum(struct mbuf *m, uint32_t *meta_ctrl, uint32_t *meta_word2)
+{
+	struct ether_extracted ext;
+	uint16_t flags = m->m_pkthdr.csum_flags;
+	uint32_t ctrl, l3off;
+
+	if (!ISSET(flags, M_IPV4_CSUM_OUT | M_TCP_CSUM_OUT | M_UDP_CSUM_OUT))
+		return (0);
+
+	ether_extract_headers(m, &ext);
+	if (ext.ip4 == NULL)
+		return (0);
+
+	ctrl = ENA_L3_PROTO_IPV4;
+	if (ISSET(flags, M_IPV4_CSUM_OUT))
+		ctrl |= ENA_TXD_L3_CSUM_EN;
+	if (ISSET(flags, M_TCP_CSUM_OUT) && ext.tcp != NULL)
+		ctrl |= (ENA_L4_PROTO_TCP << ENA_TXD_L4_PROTO_SHIFT) |
+		    ENA_TXD_L4_CSUM_EN | ENA_TXD_L4_CSUM_PARTIAL;
+	else if (ISSET(flags, M_UDP_CSUM_OUT) && ext.udp != NULL)
+		ctrl |= (ENA_L4_PROTO_UDP << ENA_TXD_L4_PROTO_SHIFT) |
+		    ENA_TXD_L4_CSUM_EN | ENA_TXD_L4_CSUM_PARTIAL;
+
+	l3off = ETHER_HDR_LEN + (ext.evh != NULL ? ETHER_VLAN_ENCAP_LEN : 0);
+	*meta_ctrl |= ctrl;
+	*meta_word2 = ext.iphlen | (l3off << ENA_TXM_L3_HDR_OFF_SHIFT);
+	return (1);
+}
+
+/*
  * Host mode submission: one descriptor per DMA segment, written into
  * the SQ ring in RAM.  The first descriptor carries first|comp_req and
  * the req_id (the slot index), the last carries last, all carry the
  * phase.  header_length stays zero: the device parses headers itself.
+ * A packet with checksum offload gets a meta descriptor in front,
+ * which then takes the first bit.
  */
 static unsigned int
 ena_tx_submit_host(struct ena_txr *txr, struct ena_tx_slot *slot)
@@ -2828,8 +2920,27 @@ ena_tx_submit_host(struct ena_txr *txr, struct ena_tx_slot *slot)
 	bus_dmamap_t map = slot->ets_map;
 	uint32_t len_ctrl, meta_ctrl;
 	uint16_t req_id = slot - txr->txr_slots;
+	uint32_t csum_ctrl = 0, csum_word2 = 0;
+	unsigned int nmeta = 0;
 	uint64_t addr;
 	int i;
+
+	if (ena_tx_csum(slot->ets_m, &csum_ctrl, &csum_word2)) {
+		txd = &ring[txr->txr_prod & (txr->txr_ndescs - 1)];
+		len_ctrl = ENA_TXD_META_DESC | ENA_TXM_EXT_VALID |
+		    ENA_TXM_ETH_META_TYPE | ENA_TXM_META_STORE | ENA_TXD_FIRST;
+		if (txr->txr_sq_phase)
+			len_ctrl |= ENA_TXD_PHASE;
+		htolem32(&txd->etd_len_ctrl, len_ctrl);
+		htolem32(&txd->etd_meta_ctrl, 0);
+		htolem32(&txd->etd_addr_lo, csum_word2);
+		htolem32(&txd->etd_addr_hi_hdr, 0);
+
+		txr->txr_prod++;
+		if ((txr->txr_prod & (txr->txr_ndescs - 1)) == 0)
+			txr->txr_sq_phase ^= 1;
+		nmeta = 1;
+	}
 
 	for (i = 0; i < map->dm_nsegs; i++) {
 		txd = &ring[txr->txr_prod & (txr->txr_ndescs - 1)];
@@ -2840,7 +2951,10 @@ ena_tx_submit_host(struct ena_txr *txr, struct ena_tx_slot *slot)
 		meta_ctrl = 0;
 
 		if (i == 0) {
-			len_ctrl |= ENA_TXD_FIRST | ENA_TXD_COMP_REQ;
+			len_ctrl |= ENA_TXD_COMP_REQ;
+			if (nmeta == 0)
+				len_ctrl |= ENA_TXD_FIRST;
+			meta_ctrl = csum_ctrl;
 			ena_tx_req_id(&len_ctrl, &meta_ctrl, req_id);
 		}
 		if (i == map->dm_nsegs - 1)
@@ -2858,7 +2972,7 @@ ena_tx_submit_host(struct ena_txr *txr, struct ena_tx_slot *slot)
 			txr->txr_sq_phase ^= 1;
 	}
 
-	return (map->dm_nsegs);
+	return (nmeta + map->dm_nsegs);
 }
 
 /*
@@ -2906,6 +3020,7 @@ ena_tx_submit_llq(struct ena_txr *txr, struct ena_tx_slot *slot)
 	uint64_t addr;
 	unsigned int units = 0, di = 0, cap = ENA_LLQ_DESCS_BEFORE_HDR;
 	unsigned int push, skip, seglen;
+	uint32_t csum_ctrl = 0, csum_word2 = 0;
 	int i;
 
 	/*
@@ -2926,12 +3041,14 @@ ena_tx_submit_llq(struct ena_txr *txr, struct ena_tx_slot *slot)
 	m_copydata(m, 0, push, (caddr_t)entry + ENA_LLQ_HDR_OFF);
 
 	/* Every packet carries its own meta descriptor (no meta caching). */
+	ena_tx_csum(m, &csum_ctrl, &csum_word2);
 	txd = &descs[di++];
 	len_ctrl = ENA_TXD_META_DESC | ENA_TXM_EXT_VALID |
 	    ENA_TXM_ETH_META_TYPE | ENA_TXM_META_STORE | ENA_TXD_FIRST;
 	if (txr->txr_sq_phase)
 		len_ctrl |= ENA_TXD_PHASE;
 	htolem32(&txd->etd_len_ctrl, len_ctrl);
+	htolem32(&txd->etd_addr_lo, csum_word2);
 
 	/*
 	 * The first data descriptor covers the first chunk of payload
@@ -2957,7 +3074,7 @@ ena_tx_submit_llq(struct ena_txr *txr, struct ena_tx_slot *slot)
 	/* FIRST is on the meta descriptor, so never on this data one. */
 	if (txr->txr_sq_phase)
 		len_ctrl |= ENA_TXD_PHASE;
-	meta_ctrl = 0;
+	meta_ctrl = csum_ctrl;
 	ena_tx_req_id(&len_ctrl, &meta_ctrl, req_id);
 	hi_hdr = (push << ENA_TXD_HDR_LEN_SHIFT) |
 	    (ena_addr_hi(addr) & ENA_TXD_ADDR_HI_MASK);
@@ -3066,9 +3183,13 @@ ena_start(struct ifqueue *ifq)
 	 * the PREWRITE before the doorbell lives in ena_tx_kick_host().
 	 */
 	for (;;) {
-		/* One spare slot distinguishes a full ring from empty. */
+		/*
+		 * One spare slot distinguishes a full ring from empty; a
+		 * packet takes up to ENA_TX_NSEGS segments plus a meta
+		 * descriptor.
+		 */
 		free = txr->txr_ndescs - 1 - txr->txr_used;
-		if (free < ENA_TX_NSEGS) {
+		if (free < ENA_TX_NSEGS + 1) {
 			txr->txr_st.stalls++;
 			ifq_set_oactive(ifq);
 			break;
